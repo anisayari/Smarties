@@ -1,6 +1,7 @@
 """Train and reuse a supervised classifier for raw text documents."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
+from inspect import signature
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,7 @@ from sklearn.utils.validation import check_consistent_length, check_is_fitted
 
 
 def _documents(texts):
-    if isinstance(texts, (str, bytes, Mapping)) or getattr(texts, "ndim", 1) != 1:
+    if isinstance(texts, (str, bytes, Mapping, Set)) or getattr(texts, "ndim", 1) != 1:
         raise TypeError("Expected a collection of documents. For one document, use [text].")
     documents = list(texts)
     if not documents:
@@ -42,8 +43,14 @@ class _StaticEmbeddings(TransformerMixin, BaseEstimator):
 
     def transform(self, X):
         check_is_fitted(self, "model_")
-        vectors = self.model_.encode(X, use_multiprocessing=False)
-        return normalize(np.asarray(vectors, dtype=np.float32))
+        # Older Model2Vec releases may spawn workers by default. Recent releases
+        # removed that option and warn even when it is explicitly disabled.
+        encode = self.model_.encode
+        options = {"use_multiprocessing": False} if "use_multiprocessing" in signature(encode).parameters else {}
+        vectors = np.asarray(encode(X, **options), dtype=np.float32)
+        if vectors.ndim != 2 or vectors.shape[0] != len(X):
+            raise ValueError("The encoder must return one vector per document.")
+        return normalize(vectors)
 
 
 class TextClassifier(ClassifierMixin, BaseEstimator):
@@ -78,20 +85,41 @@ class TextClassifier(ClassifierMixin, BaseEstimator):
             features.append(("embedding", _StaticEmbeddings(self.encoder)))
         return FeatureUnion(features)
 
-    def fit(self, X, y):
-        """Fit on training documents and labels. Accepts generators as well as lists."""
+    def fit(self, X, y, sample_weight=None):
+        """Fit ordered documents and labels, optionally weighting each example.
+
+        Zero-weight documents are excluded before learning the vocabulary.
+        Positive weights affect the logistic loss, not the TF-IDF statistics.
+        """
         documents = _documents(X)
-        if isinstance(y, (str, bytes, Mapping)) or getattr(y, "ndim", 1) != 1:
+        if isinstance(y, (str, bytes, Mapping, Set)) or getattr(y, "ndim", 1) != 1:
             raise TypeError("Expected a collection of labels.")
         labels = list(y)
         check_consistent_length(documents, labels)
+        if any(isinstance(label, str) for label in labels) and not all(
+                isinstance(label, str) for label in labels):
+            raise ValueError("Labels must not mix strings and numeric values.")
+        fit_params = {}
+        if sample_weight is not None:
+            if isinstance(sample_weight, (str, bytes, Mapping, Set)):
+                raise TypeError("Expected an ordered collection of sample weights.")
+            weights = np.asarray(list(sample_weight), dtype=np.float64)
+            check_consistent_length(documents, weights)
+            if weights.ndim != 1 or not np.isfinite(weights).all() or (weights < 0).any():
+                raise ValueError("Expected one finite, non-negative weight per document.")
+            keep = np.flatnonzero(weights)
+            if not len(keep):
+                raise ValueError("At least one sample weight must be positive.")
+            documents = [documents[i] for i in keep]
+            labels = [labels[i] for i in keep]
+            fit_params["classifier__sample_weight"] = weights[keep]
         pipeline = Pipeline([
             ("features", self._features()),
             ("classifier", LogisticRegression(C=self.C, solver="saga", max_iter=500,
                                                random_state=self.random_state, tol=1e-3)),
         ])
         # Publish a new fitted pipeline only after every training step succeeds.
-        self.pipeline_ = pipeline.fit(documents, labels)
+        self.pipeline_ = pipeline.fit(documents, labels, **fit_params)
         return self
 
     @property

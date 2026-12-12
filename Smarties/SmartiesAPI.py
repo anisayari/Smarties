@@ -240,16 +240,23 @@ def _wiki_query(language, **params):
 
 def _wiki_pages(language, **params):
     continuation = {}
+    seen = set()
     while True:
         response = _wiki_query(language, **params, **continuation)
-        yield from response["query"]["pages"]
+        yield from response.get("query", {}).get("pages", ())
         continuation = response.get("continue")
         if not continuation:
             break
+        marker = tuple(sorted(continuation.items()))
+        if marker in seen:
+            raise RuntimeError("MediaWiki repeated a continuation token.")
+        seen.add(marker)
 
 
 def _page_record(language, **params):
-    page = next(_wiki_pages(language, **params))
+    page = next(_wiki_pages(language, **params), None)
+    if page is None:
+        raise LookupError("Wikipedia returned no matching article.")
     if "missing" in page or "invalid" in page or "disambiguation" in page.get("pageprops", {}):
         raise LookupError(f"Missing or ambiguous Wikipedia article: {page.get('title')}")
     return page
@@ -355,7 +362,7 @@ def get_sorted_linked_page(pageid):
 def get_page_views_dict(links):
     from mwviews.api import PageviewsClient
 
-    titles = list(links)
+    titles = list(dict.fromkeys(links))
     totals = {title: 0 for title in titles}
     if titles:
         client = PageviewsClient(user_agent="Smarties (https://github.com/anisayari/Smarties)", parallelism=1)

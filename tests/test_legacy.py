@@ -183,7 +183,7 @@ def test_pageview_aggregation(monkeypatch):
             return {"day_one": {"A_B": 4, "Mars": None}, "day_two": {"A_B": 2, "Mars": 3}}
 
     monkeypatch.setattr(mwviews, "PageviewsClient", Client)
-    assert list(sm.get_page_views_dict(["A B", "Mars"]).items()) == [("A B", 6), ("Mars", 3)]
+    assert list(sm.get_page_views_dict(["A B", "Mars", "A B"]).items()) == [("A B", 6), ("Mars", 3)]
 
 
 def test_merge_caps_and_deduplicates_existing_ids_before_selecting_links(tmp_path, monkeypatch):
@@ -225,3 +225,17 @@ def test_export_old_redirects_and_cross_theme_aliases_only_once(tmp_path, monkey
     assert result[["Class", "SubClass", "Content"]].values.tolist() == [
         ["Alpha", "Alpha", "document 7"], ["Beta", "Beta", "document 9"],
     ]
+
+
+def test_empty_wikipedia_batch_and_repeated_continuation(monkeypatch):
+    continuation = {"continue": "||", "plcontinue": "one"}
+    replies = iter([{"continue": continuation},
+                    {"query": {"pages": [{"title": "Solar"}]}}])
+    monkeypatch.setattr(api, "_wiki_query", lambda *args, **kwargs: next(replies))
+    assert api._page_record("en", titles="Solar")["title"] == "Solar"
+    monkeypatch.setattr(api, "_wiki_query", lambda *args, **kwargs: {"continue": continuation})
+    with pytest.raises(RuntimeError, match="continuation"):
+        list(api._wiki_pages("en", titles="Solar"))
+    monkeypatch.setattr(api, "_wiki_query", lambda *args, **kwargs: {"query": {"pages": []}})
+    with pytest.raises(LookupError):
+        api._page_record("en", titles="Solar")

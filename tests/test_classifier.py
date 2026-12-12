@@ -84,3 +84,55 @@ def test_semantic_methods_train_and_reload_offline(method, tmp_path, monkeypatch
     artifact = tmp_path / "semantic.joblib"
     joblib.dump(model, artifact)
     assert joblib.load(artifact).predict(["orbite", "équipe"]).tolist() == ["espace", "sport"]
+
+
+def test_zero_weights_are_removed_before_vocabulary_and_class_discovery():
+    reference = TextClassifier().fit(TEXTS, LABELS)
+    weighted = TextClassifier().fit(TEXTS + ["outlier"], LABELS + ["other"],
+                                    sample_weight=iter([1] * 6 + [0]))
+    np.testing.assert_array_equal(weighted.classes_, reference.classes_)
+    np.testing.assert_allclose(weighted.predict_proba(TEXTS), reference.predict_proba(TEXTS),
+                               atol=1e-6)
+
+
+def test_weights_influence_identical_documents():
+    texts = ["same"] * 8
+    labels = [1] * 4 + [2] * 4
+    first = TextClassifier().fit(texts, labels, sample_weight=[1] * 4 + [0.2] * 4)
+    second = TextClassifier().fit(texts, labels, sample_weight=[0.2] * 4 + [1] * 4)
+    assert first.predict(["same"])[0] == 1
+    assert second.predict(["same"])[0] == 2
+
+
+@pytest.mark.parametrize("weights", [[1], [0] * 6, [-1] * 6, [np.inf] * 6, [np.nan] * 6,
+                                      [[1]] * 6, {1, 2}, "123456"])
+def test_failed_weight_validation_preserves_existing_model(weights):
+    model = TextClassifier().fit(TEXTS, LABELS)
+    old = model.pipeline_
+    with pytest.raises((TypeError, ValueError)):
+        model.fit(TEXTS, LABELS, sample_weight=weights)
+    assert model.pipeline_ is old
+
+
+def test_rejects_unordered_data_and_silent_label_coercion():
+    with pytest.raises(TypeError):
+        TextClassifier().fit(set(TEXTS), LABELS)
+    with pytest.raises(TypeError):
+        TextClassifier().fit(TEXTS, set(LABELS))
+    with pytest.raises(ValueError, match="mix"):
+        TextClassifier().fit(TEXTS, [1, "1", 1, 2, 2, 2])
+
+
+def test_legacy_encoder_runs_in_process_and_wrong_batch_size_is_rejected():
+    from Smarties.classifier import _StaticEmbeddings
+
+    class Encoder:
+        def encode(self, texts, use_multiprocessing=True):
+            assert use_multiprocessing is False
+            return [[3, 4]]
+
+    embeddings = _StaticEmbeddings("unused")
+    embeddings.model_ = Encoder()
+    np.testing.assert_allclose(embeddings.transform(["one"]), [[0.6, 0.8]])
+    with pytest.raises(ValueError, match="per document"):
+        embeddings.transform(["one", "two"])

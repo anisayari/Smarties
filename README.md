@@ -29,8 +29,17 @@ print(model.classes_)                   # column order in predict_proba
 print(model.predict_proba(documents))   # two rows, one per document
 ```
 
-Pass a list of strings, including for a single prediction. You can use integer
-or string labels. Fit once, then reuse the fitted vocabulary, encoder and class
+Pass a list of strings, including for a single prediction. Use integer labels
+or string labels consistently. Keep documents, labels and weights in the same
+order. Unordered sets are rejected.
+
+To account for differing annotation confidence, use
+`model.fit(texts, labels, sample_weight=weights)` on the development branch.
+Supply one finite, non-negative weight per document. A weight of zero excludes
+a document before fitting the vocabulary. Positive weights affect the logistic
+regression loss. At least two classes must remain after exclusions.
+
+Fit once, then reuse the fitted vocabulary, encoder and class
 order across batches. To try the five sports in the bundled Wikipedia corpus,
 run `python example/main.py "the football team won a soccer match"` after installation
 from a clone.
