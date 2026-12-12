@@ -239,3 +239,109 @@ def test_empty_wikipedia_batch_and_repeated_continuation(monkeypatch):
     monkeypatch.setattr(api, "_wiki_query", lambda *args, **kwargs: {"query": {"pages": []}})
     with pytest.raises(LookupError):
         api._page_record("en", titles="Solar")
+
+
+@pytest.mark.parametrize("defect", ["empty", "metadata", "extract"])
+def test_partial_response_does_not_replace_corpus_or_labels(tmp_path, monkeypatch, defect):
+    monkeypatch.chdir(tmp_path)
+    wiki, corpus, labels = (tmp_path / name for name in ("wiki.json", "articles.csv", "mapping.json"))
+    wiki.write_text(json.dumps({"A": {"Alpha": 1}, "B": {"Beta": 2}}))
+    corpus.write_bytes(b"previous")
+    labels.write_bytes(b'{"A": 0}')
+
+    def query(language, *, pageids, prop, **kwargs):
+        record = {"pageid": pageids, "title": "Title", "fullurl": "https://example.invalid",
+                  "extract": "Text"}
+        if pageids == 2:
+            if defect == "empty":
+                return {}
+            if prop == "extracts" and defect == "extract":
+                del record["extract"]
+            if prop == "info|pageprops" and defect == "metadata":
+                del record["fullurl"]
+        return {"query": {"pages": [record]}}
+
+    monkeypatch.setattr(api, "_wiki_query", query)
+    with pytest.raises((RuntimeError, LookupError)):
+        sm.construct_database_from_knowledge_base(wiki, corpus)
+    assert corpus.read_bytes() == b"previous"
+    assert labels.read_bytes() == b'{"A": 0}'
+    assert set(tmp_path.iterdir()) == {wiki, corpus, labels}
+
+
+@pytest.mark.parametrize("target", ["wiki.json", "mapping.json", "alias.json"])
+def test_rejects_conflicting_corpus_paths_before_fetch(tmp_path, monkeypatch, target):
+    monkeypatch.chdir(tmp_path)
+    wiki = tmp_path / "wiki.json"
+    wiki.write_bytes(b'{"A":{"Alpha":1}}')
+    if target == "alias.json":
+        (tmp_path / target).hardlink_to(wiki)
+
+    monkeypatch.setattr(api, "get_page", lambda **kw: pytest.fail("unexpected fetch"))
+    with pytest.raises(ValueError, match="distinct"):
+        sm.construct_database_from_knowledge_base(wiki, target)
+    assert wiki.read_bytes() == b'{"A":{"Alpha":1}}'
+    assert not (tmp_path / "mapping.json").exists()
+
+
+def test_explicitly_missing_articles_and_numeric_text_round_trip(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    wiki = tmp_path / "wiki.json"
+    wiki.write_text(json.dumps({"02": {"007": 1, "Deleted": 2}, "01": {"001": 3}}))
+
+    def query(language, *, pageids, **kw):
+        record = {"pageid": pageids, "title": "Title", "fullurl": "https://example.invalid",
+                  "extract": f"00{pageids}"}
+        if pageids == 2:
+            record = {"missing": True}
+        return {"query": {"pages": [record]}}
+
+    monkeypatch.setattr(api, "_wiki_query", query)
+    sm.construct_database_from_knowledge_base(wiki, "out.csv")
+    frame = sm.import_database("out.csv", split=False)
+    assert frame[["Content", "Class", "SubClass", "class_labelized"]].values.tolist() == [
+        ["001", "02", "007", 1], ["003", "01", "001", 0],
+    ]
+    assert sm.import_database("out.csv")["Content"].tolist() == ["001", "003"]
+
+
+def test_overlapping_exports_keep_distinct_label_ids(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    first, second = tmp_path / "one.json", tmp_path / "two.json"
+    first.write_bytes(b'{"A":{"Alpha":1}}')
+    second.write_bytes(b'{"B":{"Beta":2}}')
+    monkeypatch.setattr(api, "get_page", lambda *, pageid: SimpleNamespace(pageid=pageid, content="Test"))
+    save = api._write_json
+
+    def overlap(path, labels):
+        if "B" not in labels:
+            with pytest.raises(RuntimeError, match="export"):
+                sm.construct_database_from_knowledge_base(second, "second.csv")
+        save(path, labels)
+
+    monkeypatch.setattr(api, "_write_json", overlap)
+    sm.construct_database_from_knowledge_base(first, "first.csv")
+    sm.construct_database_from_knowledge_base(second, "second.csv")
+    assert json.loads((tmp_path / "mapping.json").read_text()) == {"A": 0, "B": 1}
+    for path, expected in (("first.csv", 0), ("second.csv", 1)):
+        assert sm.import_database(path, split=False)["class_labelized"].tolist() == [expected]
+
+
+def test_publication_failure_releases_lock_and_preserves_corpus(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    wiki, corpus = tmp_path / "source.json", tmp_path / "articles.csv"
+    wiki.write_bytes(b'{"A":{"Alpha":1}}')
+    corpus.write_bytes(b"previous")
+    monkeypatch.setattr(api, "get_page", lambda **kw: SimpleNamespace(pageid=1, content='A "quote"; here'))
+
+    def full(*args):
+        raise OSError("no space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "_write_json", full)
+        with pytest.raises(OSError, match="no space"):
+            sm.construct_database_from_knowledge_base(wiki, corpus)
+    assert corpus.read_bytes() == b"previous"
+    assert set(tmp_path.iterdir()) == {wiki, corpus}
+    sm.construct_database_from_knowledge_base(wiki, corpus)
+    assert sm.import_database(corpus, split=False)["Content"].tolist() == ['A "quote"; here']

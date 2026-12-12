@@ -98,6 +98,18 @@ The CSV has `Content`, `Class`, `SubClass` (the article title) and
 in the working directory. Train/test splits should keep an entire article on
 one side, including when training on its sentences.
 
+Use different paths for the source dictionary, CSV and label mapping. Smarties
+stages cleaned articles in a temporary file next to the CSV, so allow room for
+both the temporary data and the new CSV. Incomplete responses abort the export.
+Articles explicitly marked missing, invalid or ambiguous are skipped. The
+importer preserves leading zeros in text, topic names and article titles.
+
+Only one export can publish to the same mapping at a time. Retry after a busy
+export finishes. If an interrupted process leaves an empty
+`.mapping.json.lock` directory, confirm no writer is running before removing
+that directory. A failed final CSV rename can leave extra IDs in the mapping.
+Existing IDs retain their meaning.
+
 `init=True` rebuilds the topics listed in the call. The default merges new
 articles into existing topics. When applying a link cap to an old dictionary,
 pass all seed titles you want to keep for a topic. The original JSON format

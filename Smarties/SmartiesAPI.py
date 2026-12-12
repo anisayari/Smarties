@@ -10,7 +10,7 @@ from numbers import Integral
 import os
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
 from urllib.parse import quote_plus, urlencode
 from urllib.request import Request, urlopen
 
@@ -253,12 +253,18 @@ def _wiki_pages(language, **params):
         seen.add(marker)
 
 
+class _UnavailableArticle(LookupError):
+    """MediaWiki explicitly marked an article missing, invalid or ambiguous."""
+
+
 def _page_record(language, **params):
     page = next(_wiki_pages(language, **params), None)
     if page is None:
         raise LookupError("Wikipedia returned no matching article.")
     if "missing" in page or "invalid" in page or "disambiguation" in page.get("pageprops", {}):
-        raise LookupError(f"Missing or ambiguous Wikipedia article: {page.get('title')}")
+        raise _UnavailableArticle(f"Missing or ambiguous Wikipedia article: {page.get('title')}")
+    if params.get("prop") == "extracts" and not isinstance(page.get("extract"), str):
+        raise RuntimeError("MediaWiki did not return an article extract.")
     return page
 
 
@@ -272,12 +278,12 @@ class _WikipediaPage:
     @cached_property
     def content(self):
         record = _page_record(self.language, pageids=self.pageid, prop="extracts", explaintext=1)
-        return record.get("extract", "")
+        return record["extract"]
 
     @cached_property
     def summary(self):
         record = _page_record(self.language, pageids=self.pageid, prop="extracts", explaintext=1, exintro=1)
-        return record.get("extract", "")
+        return record["extract"]
 
     @cached_property
     def links(self):
@@ -292,6 +298,8 @@ def get_page(page=None, *, pageid=None):
     language = lang
     record = _page_record(language, prop="info|pageprops", ppprop="disambiguation",
                           inprop="url", **identifier)
+    if not all(record.get(key) for key in ("title", "pageid", "fullurl")):
+        raise RuntimeError("MediaWiki returned incomplete article metadata.")
     return _WikipediaPage(record["title"], record["pageid"], record["fullurl"], language)
 
 
@@ -428,9 +436,46 @@ def default(o):
     raise TypeError(f"Cannot encode {type(o).__name__} as JSON")
 
 
+def _check_export_paths(*paths):
+    resolved = [Path(path).resolve() for path in paths]
+    for index, path in enumerate(resolved):
+        for other in resolved[:index]:
+            if path == other or (path.exists() and other.exists() and path.samefile(other)):
+                raise ValueError("Knowledge base, corpus and mapping must use distinct paths.")
+
+
+@contextmanager
+def _publishing(lock):
+    # The check and creation must be one operation across processes.
+    try:
+        lock.mkdir()
+    except FileExistsError as exc:
+        raise RuntimeError(f"Another export holds {lock}. Retry after it finishes.") from exc
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+def _extend_labels(mapping, themes):
+    labels = _read_json(mapping) if mapping.exists() else {}
+    if not isinstance(labels, dict) or any(type(value) is not int for value in labels.values()):
+        raise ValueError(f"Expected a mapping of names to integer labels in {mapping}")
+    if len(set(labels.values())) != len(labels):
+        raise ValueError(f"Found duplicate label IDs in {mapping}")
+    next_label = max(labels.values(), default=-1) + 1
+    for name in sorted(themes - labels.keys()):
+        labels[name] = next_label
+        next_label += 1
+    return labels
+
+
 def construct_database_from_knwoledge_base(wiki_dico_path, database_file_ouput):
     """Build the legacy semicolon-separated article CSV and mapping.json."""
-    import pandas as pd
+    corpus = Path(database_file_ouput)
+    mapping = Path(mapping_file)
+    lock = mapping.with_name(f".{mapping.name}.lock")
+    _check_export_paths(wiki_dico_path, corpus, mapping, lock)
 
     # Old dictionaries may contain underscores, redirect aliases or the same ID in
     # several themes. Canonicalize through MediaWiki before assigning training labels.
@@ -444,40 +489,40 @@ def construct_database_from_knwoledge_base(wiki_dico_path, database_file_ouput):
             if key not in canonical_ids:
                 try:
                     page = get_page(pageid=key) if isinstance(key, int) else get_page(title)
-                except LookupError:
+                except _UnavailableArticle:
                     canonical_ids[key] = None
                 else:
                     canonical_ids[key] = page.pageid
                     pages[page.pageid] = page
             if canonical_ids[key] is not None:
                 knowledge[theme][title] = canonical_ids[key]
-    records = []
-    for theme, articles in up_wiki_dico(knowledge).items():
-        for title, pageid in articles.items():
-            try:
-                text = clean_wiki_page(pages[pageid].content)
-            except LookupError:
-                continue  # The article may be removed between metadata and text requests.
-            if text:
-                records.append({"Content": text, "Class": theme, "SubClass": title})
-    if not records:
-        raise ValueError("No usable Wikipedia articles were found")
-    frame = pd.DataFrame(records)
-    labels = _read_json(mapping_file) if Path(mapping_file).exists() else {}
-    if not isinstance(labels, dict) or any(type(value) is not int for value in labels.values()):
-        raise ValueError(f"Expected a mapping of names to integer labels in {mapping_file}")
-    if len(set(labels.values())) != len(labels):
-        raise ValueError(f"Found duplicate label IDs in {mapping_file}")
-    next_label = max(labels.values(), default=-1) + 1
-    for name in sorted(set(frame["Class"]) - labels.keys()):
-        labels[name] = next_label
-        next_label += 1
-    frame["class_labelized"] = frame["Class"].map(labels)
-    # Existing IDs retain their meanings across runs. A write failure leaves the old
-    # corpus readable with either the old or the extended label dictionary.
-    with _atomic_output(database_file_ouput) as output:
-        frame.to_csv(output, index=False, sep=";")
-        _write_json(mapping_file, labels)
+    # Stage one cleaned article at a time. Assign labels only to nonempty
+    # themes, still sorted by name, and preserve the original article order.
+    themes = set()
+    with TemporaryFile(mode="w+", encoding="utf-8", dir=corpus.parent) as records:
+        for theme, articles in up_wiki_dico(knowledge).items():
+            for title, pageid in articles.items():
+                try:
+                    text = clean_wiki_page(pages.pop(pageid).content)
+                except _UnavailableArticle:
+                    continue
+                if text:
+                    records.write(json.dumps([text, theme, title], ensure_ascii=False) + "\n")
+                    themes.add(theme)
+        if not themes:
+            raise ValueError("No usable Wikipedia articles were found")
+        records.seek(0)
+        # Re-read IDs under the lock after fetching all content. Extending the
+        # mapping first keeps the old corpus readable if the final rename fails.
+        with _publishing(lock):
+            labels = _extend_labels(mapping, themes)
+            with _atomic_output(corpus) as output:
+                writer = csv.writer(output, delimiter=";", lineterminator=os.linesep)
+                writer.writerow(["Content", "Class", "SubClass", "class_labelized"])
+                for line in records:
+                    text, theme, title = json.loads(line)
+                    writer.writerow([text, theme, title, labels[theme]])
+                _write_json(mapping, labels)
 
 
 construct_database_from_knowledge_base = construct_database_from_knwoledge_base
@@ -528,7 +573,8 @@ def train_classifier(X, y):
 def import_database(database_file, content_col="Content", class_col="class_labelized", sampling=False, split=True):
     import pandas as pd
 
-    df = pd.read_csv(database_file, sep=";", encoding="utf-8", keep_default_na=False)
+    df = pd.read_csv(database_file, sep=";", encoding="utf-8", keep_default_na=False,
+                     dtype={content_col: str, "Class": str, "SubClass": str})
     names = dict(zip(df[class_col], df["Class"])) if "Class" in df else {}
     if split:
         df = split_content(df, content_col, class_col)
